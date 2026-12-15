@@ -99,7 +99,7 @@ Releases are Linux executables published as a zip, and [Rokit](https://github.co
 ```toml
 [tools]
 rojo = "rojo-rbx/rojo@7.7.1"
-rojo-share = "Petri-Hub/rojo-share@0.1.2"
+rojo-share = "Petri-Hub/rojo-share@0.2.0"
 ```
 
 Then install it, trusting the repository once so Rokit accepts a release it has not seen:
