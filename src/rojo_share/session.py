@@ -2,9 +2,9 @@
 
 import asyncio
 import os
-import re
 import shutil
 import signal
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,8 +12,13 @@ from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, web
 
 from rojo_share.proxy import create_app
+from rojo_share.tunnels import (
+    DEFAULT_TUNNEL,
+    PROVIDERS,
+    TunnelProvider,
+    alternative_hint,
+)
 
-TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com\b")
 DOH_URL = "https://1.1.1.1/dns-query"
 STARTUP_SECONDS = 45
 DNS_SECONDS = 20
@@ -26,9 +31,17 @@ class SessionError(Exception):
     """A session could not start or stopped unexpectedly."""
 
 
-async def _start_process(*command: str, cwd: Path) -> asyncio.subprocess.Process:
+class TunnelError(SessionError):
+    """A tunnel provider failed to start or stay connected."""
+
+
+async def _start_process(
+    *command: str,
+    cwd: Path,
+    error_cls: type[SessionError] = SessionError,
+) -> asyncio.subprocess.Process:
     if shutil.which(command[0]) is None:
-        raise SessionError(f"{command[0]} is not on PATH; install it or add it to PATH")
+        raise error_cls(f"{command[0]} is not on PATH; install it or add it to PATH")
     return await asyncio.create_subprocess_exec(
         *command,
         cwd=cwd,
@@ -41,6 +54,7 @@ async def _start_process(*command: str, cwd: Path) -> asyncio.subprocess.Process
 async def _read_output(
     process: asyncio.subprocess.Process,
     name: str,
+    provider: TunnelProvider | None = None,
     url_found: asyncio.Future[str] | None = None,
 ) -> None:
     assert process.stdout is not None
@@ -49,21 +63,20 @@ async def _read_output(
         line = raw_line.decode(errors="replace").rstrip()
         if line:
             recent = line
-        if url_found is not None and not url_found.done():
-            match = TUNNEL_URL.search(line)
-            if match:
-                url_found.set_result(match.group())
+        if provider is not None and url_found is not None and not url_found.done():
+            url = provider.parse_url(line)
+            if url is not None:
+                url_found.set_result(url)
         if "ERR" in line or "ERROR" in line:
             print(f"[{name}] {line}", flush=True)
     if url_found is not None and not url_found.done():
-        detail = f": {recent}" if recent else ""
-        if "status 429" in detail:
-            detail += (
-                "; Cloudflare is rate limiting new tunnels for this network"
-                " (error 1015), so wait up to an hour before retrying"
-            )
+        detail = (
+            provider.diagnose_exit(recent, process.returncode)
+            if provider is not None
+            else (f": {recent}" if recent else "")
+        )
         url_found.set_exception(
-            SessionError(f"{name} exited before reporting a URL{detail}")
+            TunnelError(f"{name} exited before reporting a URL{detail}")
         )
 
 
@@ -78,6 +91,18 @@ async def _stop_process(process: asyncio.subprocess.Process | None) -> None:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         await process.wait()
+
+
+async def _cleanup_attempt(
+    rojo: asyncio.subprocess.Process | None,
+    tunnel: asyncio.subprocess.Process | None,
+    readers: list[asyncio.Task[None]],
+) -> None:
+    await _stop_process(rojo)
+    await _stop_process(tunnel)
+    for reader in readers:
+        with suppress(asyncio.CancelledError):
+            await reader
 
 
 async def _wait_for_public_dns(hostname: str) -> bool | None:
@@ -113,7 +138,11 @@ async def _wait_for_public_dns(hostname: str) -> bool | None:
     return False
 
 
-async def _wait_for_rojo(url: str, rojo: asyncio.subprocess.Process) -> None:
+async def _wait_for_rojo(
+    url: str,
+    rojo: asyncio.subprocess.Process,
+    tunnel: asyncio.subprocess.Process | None = None,
+) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + READY_SECONDS
     next_report = PROGRESS_SECONDS
@@ -122,6 +151,11 @@ async def _wait_for_rojo(url: str, rojo: asyncio.subprocess.Process) -> None:
         while loop.time() < deadline:
             if rojo.returncode is not None:
                 raise SessionError(f"Rojo exited with status {rojo.returncode}")
+            if tunnel is not None and tunnel.returncode is not None:
+                raise TunnelError(
+                    f"the tunnel exited before reaching Rojo"
+                    f" (status {tunnel.returncode})"
+                )
             try:
                 async with client.get(f"{url}/api/rojo") as response:
                     if (
@@ -141,47 +175,49 @@ async def _wait_for_rojo(url: str, rojo: asyncio.subprocess.Process) -> None:
                 )
                 next_report += PROGRESS_SECONDS
             await asyncio.sleep(0.5)
-    raise SessionError(
+    raise TunnelError(
         f"the tunnel did not reach Rojo within {READY_SECONDS}s: {last_error}"
     )
 
 
-async def serve(
+async def _start_provider_session(
+    provider: TunnelProvider,
     project: Path,
     rojo_port: int,
-    duration: float,
-    heartbeat: float,
-) -> None:
-    runner = web.AppRunner(create_app(rojo_port, heartbeat))
+    proxy_port: int,
+) -> tuple[
+    str,
+    asyncio.subprocess.Process,
+    asyncio.subprocess.Process,
+    list[asyncio.Task[None]],
+]:
     tunnel = None
     rojo = None
     readers: list[asyncio.Task[None]] = []
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
     try:
-        await site.start()
-        proxy_port = runner.addresses[0][1]
         loop = asyncio.get_running_loop()
         url_found: asyncio.Future[str] = loop.create_future()
         tunnel = await _start_process(
-            "cloudflared",
-            "tunnel",
-            "--url",
-            f"http://127.0.0.1:{proxy_port}",
+            *provider.command(proxy_port),
             cwd=project.parent,
+            error_cls=TunnelError,
         )
         readers.append(
-            asyncio.create_task(_read_output(tunnel, "cloudflared", url_found))
+            asyncio.create_task(
+                _read_output(tunnel, provider.binary, provider, url_found)
+            )
         )
         try:
             url = await asyncio.wait_for(url_found, STARTUP_SECONDS)
         except TimeoutError as error:
-            raise SessionError(
-                f"cloudflared did not report a URL within {STARTUP_SECONDS}s"
+            raise TunnelError(
+                f"{provider.binary} did not report a URL within {STARTUP_SECONDS}s"
             ) from error
 
+        print(f"Tunnel provider: {provider.name}", flush=True)
         print(f"Tunnel URL: {url}", flush=True)
         hostname = urlsplit(url).hostname
+        assert hostname is not None
         rojo = await _start_process(
             "rojo",
             "serve",
@@ -195,13 +231,70 @@ async def serve(
             cwd=project.parent,
         )
         readers.append(asyncio.create_task(_read_output(rojo, "rojo")))
-        published = await _wait_for_public_dns(hostname)
-        if published is False:
-            print(
-                f"The hostname was not in DNS after {DNS_SECONDS}s; checking anyway",
-                flush=True,
-            )
-        await _wait_for_rojo(url, rojo)
+        if provider.wait_for_public_dns:
+            published = await _wait_for_public_dns(hostname)
+            if published is False:
+                print(
+                    f"The hostname was not in DNS after {DNS_SECONDS}s;"
+                    " checking anyway",
+                    flush=True,
+                )
+        await _wait_for_rojo(url, rojo, tunnel)
+        return url, tunnel, rojo, readers
+    except BaseException:
+        await _cleanup_attempt(rojo, tunnel, readers)
+        raise
+
+
+async def serve(
+    project: Path,
+    rojo_port: int,
+    duration: float,
+    heartbeat: float,
+    tunnels: Sequence[TunnelProvider] | None = None,
+) -> None:
+    providers = list(tunnels) if tunnels is not None else [PROVIDERS[DEFAULT_TUNNEL]]
+    runner = web.AppRunner(create_app(rojo_port, heartbeat))
+    active_provider: TunnelProvider | None = None
+    tunnel = None
+    rojo = None
+    readers: list[asyncio.Task[None]] = []
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    try:
+        await site.start()
+        proxy_port = runner.addresses[0][1]
+        failures: list[tuple[str, str]] = []
+        for index, provider in enumerate(providers):
+            try:
+                url, tunnel, rojo, readers = await _start_provider_session(
+                    provider, project, rojo_port, proxy_port
+                )
+                active_provider = provider
+                break
+            except TunnelError as error:
+                failures.append((provider.name, str(error)))
+                if index + 1 < len(providers):
+                    next_provider = providers[index + 1]
+                    print(
+                        f"Tunnel {provider.name} failed ({error});"
+                        f" trying {next_provider.name}...",
+                        flush=True,
+                    )
+                    continue
+                if len(failures) == 1:
+                    raise TunnelError(
+                        f"{error}{alternative_hint([provider.name])}"
+                    ) from error
+                summary = "; ".join(f"{name}: {msg}" for name, msg in failures)
+                tried = [name for name, _ in failures]
+                raise TunnelError(
+                    f"all tunnels failed ({summary}){alternative_hint(tried)}"
+                ) from error
+
+        assert active_provider is not None
+        assert tunnel is not None
+        assert rojo is not None
         print(f"Studio URL: {url} (port 443)", flush=True)
         print(f"Session expires in {duration:g} seconds", flush=True)
 
@@ -216,13 +309,13 @@ async def serve(
             with suppress(asyncio.CancelledError):
                 await task
         if done:
-            failed = "cloudflared" if tunnel.returncode is not None else "Rojo"
-            raise SessionError(f"{failed} stopped unexpectedly")
+            if tunnel.returncode is not None:
+                hint = alternative_hint([active_provider.name])
+                raise TunnelError(
+                    f"{active_provider.binary} stopped unexpectedly{hint}"
+                )
+            raise SessionError("Rojo stopped unexpectedly")
         print("Session duration elapsed", flush=True)
     finally:
-        await _stop_process(rojo)
-        await _stop_process(tunnel)
-        for reader in readers:
-            with suppress(asyncio.CancelledError):
-                await reader
+        await _cleanup_attempt(rojo, tunnel, readers)
         await runner.cleanup()

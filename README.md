@@ -2,7 +2,7 @@
 
 <br>
 
-<h3 align="center">A Rojo session shared through a temporary Cloudflare tunnel.<br>One command starts Rojo, a heartbeat proxy and the tunnel, then prints the address for Studio.</h3>
+<h3 align="center">A Rojo session shared through a temporary public tunnel.<br>One command starts Rojo, a heartbeat proxy and the tunnel, then prints the address for Studio.</h3>
 
 <p align="center">
   <a href="https://github.com/Petri-Hub/rojo-share/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Petri-Hub/rojo-share?logo=github&logoColor=white" /></a> <a href="https://github.com/Petri-Hub/rojo-share/actions/workflows/quality.yml"><img alt="Quality" src="https://github.com/Petri-Hub/rojo-share/actions/workflows/quality.yml/badge.svg?branch=main" /></a> <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" /> <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Petri-Hub/rojo-share" /></a> <img alt="Time spent" src="https://img.shields.io/endpoint?url=https%3A%2F%2Flab-wakapi.petri.zip%2Fapi%2Fcompat%2Fshields%2Fv1%2FPetri%2Fproject%3Arojo-share%2Finterval%3Aall_time&label=time%20spent&logo=wakatime&logoColor=white&color=blue&cacheSeconds=3600" />
@@ -12,7 +12,7 @@
 
 ## About
 
-> **TL;DR:** `rojo-share serve` starts Rojo, a small proxy that pings each Studio WebSocket so it does not go idle, and a Cloudflare Quick Tunnel as one session. It prints the `https://….trycloudflare.com` address to paste into the Rojo Studio plugin. No Cloudflare account is involved, and the URL lasts exactly as long as the command runs.
+> **TL;DR:** `rojo-share serve` starts Rojo, a small proxy that pings each Studio WebSocket so it does not go idle, and a temporary HTTPS tunnel (`cloudflared` or `zrok2`) as one session. It prints the public `https://…` address to paste into the Rojo Studio plugin, and the URL lasts exactly as long as the command runs.
 
 ## Why it exists
 
@@ -25,21 +25,21 @@ The tunnel charges for that convenience: a Quick Tunnel drops a connection that 
 A session owns three processes, and the traffic always enters through the tunnel:
 
 ```text
-Roblox Studio  ──HTTPS/WSS──▶  cloudflared  ──▶  proxy (local port)  ──▶  Rojo (127.0.0.1:34872)
-     ▲                                                │
-     └──────────────── ping every heartbeat ───────────┘
+Roblox Studio  ──HTTPS/WSS──▶  tunnel (cloudflared / zrok2)  ──▶  proxy (local port)  ──▶  Rojo (127.0.0.1:34872)
+     ▲                                                                   │
+     └──────────────────────── ping every heartbeat ─────────────────────┘
 ```
 
 1. The proxy binds to an ephemeral local port. It forwards HTTP and WebSocket traffic to Rojo, and it refuses `/api/open`.
-2. `cloudflared` opens a Quick Tunnel to that port and reports a fresh hostname. The command prints the URL as soon as it exists.
+2. The selected tunnel provider (`cloudflared` or `zrok2`) exposes that port on a fresh HTTPS hostname. The command prints the provider and URL as soon as they exist.
 3. Rojo starts on `127.0.0.1:<rojo-port>` with `--allowed-hosts` set to that hostname, because Rojo rejects a public host it was never told about.
-4. The command waits for the hostname to exist in public DNS and for `/api/rojo` to answer through the tunnel, then prints the Studio URL on port `443`.
+4. For providers that publish fresh hostnames (like Cloudflare Quick Tunnels), the command waits for the hostname to exist in public DNS, then waits for `/api/rojo` to answer through the tunnel and prints the Studio URL on port `443`.
 
 Only then is the session reported as ready. From that point the command runs until `--duration` elapses or you press Ctrl-C, and it stops all three processes on the way out.
 
 ## Scope
 
-Rojo Share targets one setup: Linux x86_64, Rojo 7.7.x, Cloudflare Quick Tunnels and one project per command. Several projects mean several `serve` processes with different `--rojo-port` values, each with its own tunnel and URL.
+Rojo Share targets one setup: Linux x86_64, Rojo 7.7.x, temporary HTTPS tunnels (`cloudflared` Quick Tunnels and `zrok2` public shares) and one project per command. Several projects mean several `serve` processes with different `--rojo-port` values, each with its own tunnel and URL.
 
 The heartbeat is the part still being proven with the real plugin. A session has to survive an idle period long enough to drop a bare tunnel, and that test needs Roblox Studio and a collaborator, so it stays open in the roadmap until it passes. Until then, the ping is the design rather than a guarantee.
 
@@ -64,6 +64,8 @@ The CLI and the proxy are small enough to read in one sitting. The released exec
 
 ```sh
 rojo-share serve default.project.json
+rojo-share serve default.project.json --tunnel zrok
+rojo-share serve default.project.json --tunnel auto
 ```
 
 | Argument or option | Default | Description |
@@ -72,8 +74,9 @@ rojo-share serve default.project.json
 | `--rojo-port` | `34872` | Local port for the Rojo server; each concurrent session needs its own |
 | `--duration` | `1h` | Maximum session lifetime |
 | `--heartbeat` | `30s` | WebSocket ping period sent to Studio |
+| `--tunnel` | `cloudflare` | Tunnel provider (`cloudflare`, `zrok`, `auto`) or a comma-separated fallback order such as `zrok,cloudflare` (also reads `ROJO_SHARE_TUNNEL`) |
 
-`--duration` and `--heartbeat` accept positive whole numbers followed by `s`, `m`, or `h`. Ctrl-C stops the session and its children.
+`--duration` and `--heartbeat` accept positive whole numbers followed by `s`, `m`, or `h`. When a tunnel fails, the error names the cause and suggests the remaining `--tunnel` alternatives; passing `--tunnel auto` or a comma-separated order falls back automatically during startup. Ctrl-C stops the session and its children.
 
 ## Notes
 
@@ -106,14 +109,15 @@ rokit trust Petri-Hub/rojo-share
 rokit install
 ```
 
-`cloudflared` is not managed by Rokit. Install it and keep it on `PATH`; the command checks for it, and for `rojo`, before starting anything.
+`cloudflared` and `zrok2` are not managed by Rokit. Install whichever tunnel binary you use and keep it on `PATH`; `zrok2` also needs to be enabled once with `zrok2 enable <token>` (copy your account token from [myzrok.io](https://myzrok.io)). The command checks for the selected tunnel binary and for `rojo` before starting anything.
 
 ## Technologies
 
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Technology | Used for |
 |:---:|---|---|
 | <img src="https://raw.githubusercontent.com/rojo-rbx/rojo/master/assets/brand_images/logo-512.png" width="20" height="20" alt="" /> | [Rojo](https://rojo.space/docs/) | The development server that syncs the project into Studio over a WebSocket |
-| <img src="https://cdn.simpleicons.org/cloudflare" width="20" height="20" alt="" /> | [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels) | The public HTTPS address, opened by `cloudflared` without an account |
+| <img src="https://cdn.simpleicons.org/cloudflare" width="20" height="20" alt="" /> | [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels) | Zero-account public HTTPS address opened by `cloudflared` |
+| <img src="https://cdn.simpleicons.org/openziti" width="20" height="20" alt="" /> | [zrok2](https://zrok.io/) | Public HTTPS/WebSocket share opened by `zrok2` for higher concurrency and fallback |
 | <img src="https://cdn.simpleicons.org/python" width="20" height="20" alt="" /> | [Python](https://docs.python.org/3/) | The language of the command and the proxy |
 | <img src="https://cdn.simpleicons.org/typer" width="20" height="20" alt="" /> | [Typer](https://typer.tiangolo.com/) | The command line, its arguments, help and exit codes |
 | <img src="https://cdn.simpleicons.org/aiohttp" width="20" height="20" alt="" /> | [aiohttp](https://docs.aiohttp.org/) | The proxy, the WebSocket relay, the heartbeat and the health check |
@@ -132,7 +136,8 @@ rokit install
 ├── src/rojo_share/
 │   ├── cli.py                 # the command, its options and the exit codes
 │   ├── proxy.py               # HTTP and WebSocket forwarding, heartbeat, /api/open denial
-│   └── session.py             # the three processes, the DNS check and the health check
+│   ├── session.py             # the three processes, fallback, DNS check and health check
+│   └── tunnels.py             # polymorphic tunnel providers (cloudflare, zrok) and resolution
 │
 ├── tests/                     # behavior checks for the command and the session
 ├── pyproject.toml             # package metadata and dependencies

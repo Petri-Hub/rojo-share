@@ -3,7 +3,7 @@ import typer
 from typer.testing import CliRunner
 
 from rojo_share.cli import app, duration_seconds
-from rojo_share.session import TUNNEL_URL
+from rojo_share.tunnels import PROVIDERS
 
 runner = CliRunner()
 
@@ -41,11 +41,40 @@ def test_serve_options(monkeypatch, tmp_path):
             "5m",
             "--heartbeat",
             "20s",
+            "--tunnel",
+            "zrok,cloudflare",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert calls == [(project.resolve(), 1234, 300, 20)]
+    assert calls == [
+        (
+            project.resolve(),
+            1234,
+            300,
+            20,
+            [PROVIDERS["zrok"], PROVIDERS["cloudflare"]],
+        )
+    ]
+
+
+def test_serve_uses_tunnel_envvar(monkeypatch, tmp_path):
+    project = tmp_path / "default.project.json"
+    project.touch()
+    calls = []
+
+    async def fake_serve(*args):
+        calls.append(args)
+
+    monkeypatch.setattr("rojo_share.cli.serve", fake_serve)
+    result = runner.invoke(
+        app,
+        ["serve", str(project)],
+        env={"ROJO_SHARE_TUNNEL": "zrok"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls == [(project.resolve(), 34872, 3600, 30, [PROVIDERS["zrok"]])]
 
 
 @pytest.mark.parametrize("option", ["--duration", "--heartbeat"])
@@ -59,6 +88,11 @@ def test_invalid_duration_option(tmp_path, option):
     assert "use a positive duration" in result.output
 
 
-def test_tunnel_url_from_cloudflared_log():
-    log = "Your quick Tunnel has been created! Visit it at https://three-words.trycloudflare.com"
-    assert TUNNEL_URL.search(log).group() == "https://three-words.trycloudflare.com"
+def test_invalid_tunnel_option(tmp_path):
+    project = tmp_path / "default.project.json"
+    project.touch()
+
+    result = runner.invoke(app, ["serve", str(project), "--tunnel", "bogus"])
+
+    assert result.exit_code == 2
+    assert "unknown tunnel 'bogus'" in result.output
